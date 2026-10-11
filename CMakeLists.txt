@@ -18,4 +18,6 @@ add_custom_target(run-tls
     COMMAND tls
     DEPENDS tls
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    USES_TERMINAL
+    VERBATIM
 )
