@@ -452,8 +452,14 @@ int main(void) {
     // authInfo.cbNonce = sizeof(iv);
     decryptedLen = ciphertextLen;
     decrypted = HeapAlloc(GetProcessHeap(), 0, decryptedLen + 1);
-    BCryptDecrypt(aesKey, ciphertext, ciphertextLen, &authInfo, iv, sizeof(iv),
+    // BCryptDecrypt verifies the GCM tag and fails with STATUS_AUTH_TAG_MISMATCH
+    // if the ciphertext, AAD or tag was tampered with
+    status = BCryptDecrypt(aesKey, ciphertext, ciphertextLen, &authInfo, iv, sizeof(iv),
         decrypted, decryptedLen, &decryptedLen, 0);
+    if (!NT_SUCCESS(status)) {
+        puts("Authentication tag didn't verify.");
+        exit(1);
+    }
     decrypted[decryptedLen] = '\0';
     if (strcmp(plaintext, (const char *)decrypted) != 0) {
         puts("Plaintexts don't match.");

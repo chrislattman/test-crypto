@@ -107,7 +107,12 @@ func main() {
 	aesgcm, _ := cipher.NewGCM(block)
 	ciphertext := aesgcm.Seal(nil, iv[:], []byte(plaintext), aad)
 
-	decrypted, _ := aesgcm.Open(nil, iv[:], ciphertext, aad)
+	// Open verifies the GCM tag and returns an error if the ciphertext, AAD or
+	// tag was tampered with
+	decrypted, err := aesgcm.Open(nil, iv[:], ciphertext, aad)
+	if err != nil {
+		log.Fatalln("Authentication tag didn't verify.")
+	}
 	recovered := string(decrypted)
 	if plaintext != recovered {
 		log.Fatalln("Plaintexts don't match.")

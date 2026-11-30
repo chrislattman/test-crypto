@@ -38,6 +38,10 @@ int main(void)
     encoded_rsa_public_key_len = statbuf.st_size;
     encoded_rsa_public_key = malloc(encoded_rsa_public_key_len);
     fp = fopen("public_key.der", "rb");
+    if (fp == NULL || encoded_rsa_public_key == NULL) {
+        perror("public_key.der");
+        exit(1);
+    }
     fread(encoded_rsa_public_key, sizeof(unsigned char), encoded_rsa_public_key_len, fp);
     fclose(fp);
     memset(&statbuf, 0, sizeof(struct stat));
@@ -45,6 +49,10 @@ int main(void)
     encoded_rsa_private_key_len = statbuf.st_size;
     encoded_rsa_private_key = malloc(encoded_rsa_private_key_len);
     fp = fopen("private_key.der", "rb");
+    if (fp == NULL || encoded_rsa_private_key == NULL) {
+        perror("private_key.der");
+        exit(1);
+    }
     fread(encoded_rsa_private_key, sizeof(unsigned char), encoded_rsa_private_key_len, fp);
     fclose(fp);
     const_ptr = encoded_rsa_private_key;
@@ -82,7 +90,7 @@ int main(void)
     EVP_DigestVerifyUpdate(verify_context, encoded_server_ecdh_public_key,
         encoded_server_ecdh_public_key_len);
     verified = EVP_DigestVerifyFinal(verify_context, (const unsigned char *) signature, signature_len);
-    if (!verified) {
+    if (verified != 1) { // 0 = bad signature, negative = error
         puts("RSA signature wasn't verified.");
         exit(1);
     }
@@ -147,11 +155,16 @@ int main(void)
     aes_gcm_decrypt_context = EVP_CIPHER_CTX_new();
     EVP_DecryptInit_ex(aes_gcm_decrypt_context, EVP_aes_256_gcm(), NULL, aes_key, iv);
     EVP_DecryptUpdate(aes_gcm_decrypt_context, NULL, &len, (const unsigned char *) aad, strlen(aad));
-    decrypted = malloc(strlen(plaintext));
+    decrypted = malloc(strlen(plaintext) + 1); // + 1 for the '\0' added below
     EVP_DecryptUpdate(aes_gcm_decrypt_context, decrypted, &len, ciphertext, ciphertext_len);
     decrypted_len = len;
     EVP_CIPHER_CTX_ctrl(aes_gcm_decrypt_context, EVP_CTRL_GCM_SET_TAG, 16, tag);
-    EVP_DecryptFinal_ex(aes_gcm_decrypt_context, decrypted + len, &len);
+    // DecryptFinal is where GCM verifies the tag: 0 means the ciphertext, AAD
+    // or tag was tampered with, and the decrypted bytes must not be used
+    if (EVP_DecryptFinal_ex(aes_gcm_decrypt_context, decrypted + len, &len) <= 0) {
+        puts("Authentication tag didn't verify.");
+        exit(1);
+    }
     decrypted_len += len;
     decrypted[decrypted_len] = '\0';
     if (strcmp(plaintext, (const char *) decrypted) != 0) {
