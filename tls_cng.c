@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <Windows.h>
 
 // #pragma comment(lib, "bcrypt.lib")
@@ -16,6 +18,7 @@ BOOL ConvertRSABlobToSPKI(PUCHAR rsaPubKeyBlob, PUCHAR *spkiBuf, ULONG *spkiBufL
     DWORD encodedPubKeyLen, spkiOutBufLen;
     CRYPT_ALGORITHM_IDENTIFIER algId = {0};
     CERT_PUBLIC_KEY_INFO pubKeyInfo = {0};
+    UCHAR rsaNullParams[] = { 0x05, 0x00 };
 
     // TODO: could be doing more specific error checking with the magic bits of rsaPubKeyBlob
     if (!rsaPubKeyBlob || !spkiBuf || !spkiBufLen) {
@@ -99,6 +102,10 @@ BOOL ConvertRSABlobToSPKI(PUCHAR rsaPubKeyBlob, PUCHAR *spkiBuf, ULONG *spkiBufL
     memcpy(spkiOutBuf + sizeof(algIdEncoded) + 3, encodedPubKey, encodedPubKeyLen);
     */
     algId.pszObjId = szOID_RSA_RSA;
+    // RFC 3279 requires the rsaEncryption parameters to be an ASN.1 NULL
+    // (0x05 0x00) rather than absent, as in algIdEncoded above
+    algId.Parameters.pbData = rsaNullParams;
+    algId.Parameters.cbData = sizeof(rsaNullParams);
     pubKeyInfo.Algorithm = algId;
     pubKeyInfo.PublicKey.pbData = encodedPubKey;
     pubKeyInfo.PublicKey.cbData = encodedPubKeyLen;
@@ -143,6 +150,10 @@ BOOL ConvertRSASPKIToBlob(PUCHAR spkiBuf, ULONG spkiBufLen, PUCHAR *rsaPubKeyBlo
     if (!status) {
         return FALSE;
     }
+    if (strcmp(pPubKeyInfo->Algorithm.pszObjId, szOID_RSA_RSA) != 0) {
+        LocalFree(pPubKeyInfo);
+        return FALSE;
+    }
 
     status = CryptDecodeObjectEx(X509_ASN_ENCODING, CNG_RSA_PUBLIC_KEY_BLOB,
         pPubKeyInfo->PublicKey.pbData, pPubKeyInfo->PublicKey.cbData,
@@ -183,6 +194,10 @@ BOOL ConvertECCBlobToSPKI(PUCHAR eccPubKeyBlob, PUCHAR *spkiBuf, ULONG *spkiBufL
 
     // TODO: could be doing more specific error checking with the magic bits of eccPubKeyBlob
     if (!eccPubKeyBlob || !spkiBuf || !spkiBufLen) {
+        return FALSE;
+    }
+    // Coordinates are copied as 48 bytes each below, so only accept P-384 keys
+    if (((BCRYPT_ECCKEY_BLOB *)eccPubKeyBlob)->cbKey != 48) {
         return FALSE;
     }
 
@@ -272,6 +287,14 @@ BOOL ConvertECCSPKIToBlob(PUCHAR spkiBuf, ULONG spkiBufLen, PUCHAR *eccPubKeyBlo
     if (!status) {
         return FALSE;
     }
+    // The memcpy below reads 96 bytes after the 0x04 prefix, so the key must
+    // be an uncompressed P-384 point (97 bytes); anything else would be read
+    // out of bounds
+    if (strcmp(pPubKeyInfo->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY) != 0 ||
+            pPubKeyInfo->PublicKey.cbData != 97 || pPubKeyInfo->PublicKey.pbData[0] != 0x04) {
+        LocalFree(pPubKeyInfo);
+        return FALSE;
+    }
 
     *eccPubKeyBlob = HeapAlloc(GetProcessHeap(), 0, 96 + sizeof(BCRYPT_ECCKEY_BLOB));
     if (!*eccPubKeyBlob) {
@@ -288,9 +311,48 @@ BOOL ConvertECCSPKIToBlob(PUCHAR spkiBuf, ULONG spkiBufLen, PUCHAR *eccPubKeyBlo
     return TRUE;
 }
 
-int main(void) {
+/**
+ * Reads an entire file into a buffer allocated with `HeapAlloc`. Returns NULL
+ * if the file can't be opened or fully read.
+ */
+static PUCHAR ReadWholeFile(LPCSTR path, ULONG *len) {
     HANDLE hFile;
-    DWORD encodedRsaPrivateKeyLen, pPrivKeyInfoLen, derBufLen;
+    DWORD size, bytesRead;
+    PUCHAR buf;
+
+    hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    size = GetFileSize(hFile, NULL);
+    if (size == INVALID_FILE_SIZE || size == 0) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    buf = HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    if (!ReadFile(hFile, buf, size, &bytesRead, NULL) || bytesRead != size) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        CloseHandle(hFile);
+        return NULL;
+    }
+    CloseHandle(hFile);
+    *len = size;
+    return buf;
+}
+
+static void Fail(const char *message) {
+    puts(message);
+    exit(1);
+}
+
+int main(void) {
+    ULONG encodedRsaPrivateKeyLen;
+    DWORD pPrivKeyInfoLen, derBufLen;
     PUCHAR encodedRsaPrivateKey, derBuf = NULL;
     PCRYPT_PRIVATE_KEY_INFO pPrivKeyInfo = NULL;
     // ULONG rsaPublicKeyBlobLen;
@@ -323,23 +385,34 @@ int main(void) {
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
 
     BCryptOpenAlgorithmProvider(&rsa, BCRYPT_RSA_ALGORITHM, NULL, 0);
-    hFile = CreateFileA("public_key.der", GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    encodedRsaPublicKeyLen = GetFileSize(hFile, NULL);
-    encodedRsaPublicKey = HeapAlloc(GetProcessHeap(), 0, encodedRsaPublicKeyLen);
-    ReadFile(hFile, encodedRsaPublicKey, encodedRsaPublicKeyLen, &bytesRead, NULL);
-    CloseHandle(hFile);
-    hFile = CreateFileA("private_key.der", GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    encodedRsaPrivateKeyLen = GetFileSize(hFile, NULL);
-    encodedRsaPrivateKey = HeapAlloc(GetProcessHeap(), 0, encodedRsaPrivateKeyLen);
-    ReadFile(hFile, encodedRsaPrivateKey, encodedRsaPrivateKeyLen, &bytesRead, NULL);
-    CloseHandle(hFile);
-    CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO,
-        encodedRsaPrivateKey, encodedRsaPrivateKeyLen, CRYPT_DECODE_ALLOC_FLAG, NULL,
-        &pPrivKeyInfo, &pPrivKeyInfoLen);
-    CryptDecodeObjectEx(X509_ASN_ENCODING, CNG_RSA_PRIVATE_KEY_BLOB,
-        pPrivKeyInfo->PrivateKey.pbData, pPrivKeyInfo->PrivateKey.cbData,
-        CRYPT_DECODE_ALLOC_FLAG, NULL, &derBuf, &derBufLen);
-    BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPRIVATE_BLOB, &rsaPrivateKey, derBuf, derBufLen, 0);
+    // Without these checks, a missing key file (e.g. running from the wrong
+    // directory) crashes with an access violation further down
+    encodedRsaPublicKey = ReadWholeFile("public_key.der", &encodedRsaPublicKeyLen);
+    if (!encodedRsaPublicKey) {
+        Fail("Couldn't read public_key.der.");
+    }
+    encodedRsaPrivateKey = ReadWholeFile("private_key.der", &encodedRsaPrivateKeyLen);
+    if (!encodedRsaPrivateKey) {
+        Fail("Couldn't read private_key.der.");
+    }
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO,
+            encodedRsaPrivateKey, encodedRsaPrivateKeyLen, CRYPT_DECODE_ALLOC_FLAG, NULL,
+            &pPrivKeyInfo, &pPrivKeyInfoLen)) {
+        Fail("Couldn't decode private_key.der as PKCS #8.");
+    }
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, CNG_RSA_PRIVATE_KEY_BLOB,
+            pPrivKeyInfo->PrivateKey.pbData, pPrivKeyInfo->PrivateKey.cbData,
+            CRYPT_DECODE_ALLOC_FLAG, NULL, &derBuf, &derBufLen)) {
+        Fail("Couldn't decode the RSA private key.");
+    }
+    status = BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPRIVATE_BLOB, &rsaPrivateKey, derBuf, derBufLen, 0);
+    if (!NT_SUCCESS(status)) {
+        Fail("Couldn't import the RSA private key.");
+    }
+    // These buffers hold private key material, so wipe them before freeing
+    SecureZeroMemory(encodedRsaPrivateKey, encodedRsaPrivateKeyLen);
+    SecureZeroMemory(pPrivKeyInfo->PrivateKey.pbData, pPrivKeyInfo->PrivateKey.cbData);
+    SecureZeroMemory(derBuf, derBufLen);
     HeapFree(GetProcessHeap(), 0, encodedRsaPrivateKey);
     LocalFree(pPrivKeyInfo);
     LocalFree(derBuf);
@@ -359,7 +432,10 @@ int main(void) {
     serverEcdhPublicKeyBlob = HeapAlloc(GetProcessHeap(), 0, serverEcdhPublicKeyBlobLen);
     BCryptExportKey(serverEcdhKeyPair, NULL, BCRYPT_ECCPUBLIC_BLOB, serverEcdhPublicKeyBlob,
         serverEcdhPublicKeyBlobLen, &serverEcdhPublicKeyBlobLen, 0);
-    ConvertECCBlobToSPKI(serverEcdhPublicKeyBlob, &encodedServerEcdhPublicKey, &encodedServerEcdhPublicKeyLen);
+    if (!ConvertECCBlobToSPKI(serverEcdhPublicKeyBlob, &encodedServerEcdhPublicKey,
+            &encodedServerEcdhPublicKeyLen)) {
+        Fail("Couldn't encode the server's ECDH public key.");
+    }
 
     BCryptOpenAlgorithmProvider(&sha256, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_HASH_REUSABLE_FLAG);
     // Tried replacing {hashObj, hashObjLen} with {NULL, 0} but ran into issues
@@ -376,10 +452,15 @@ int main(void) {
     BCryptSignHash(rsaPrivateKey, &paddingInfo, keyHash, keyHashLen, signature,
         signatureLen, &signatureLen, BCRYPT_PAD_PSS);
 
-    ConvertRSASPKIToBlob(encodedRsaPublicKey, encodedRsaPublicKeyLen, &decodedRsaPublicKeyBlob,
-        &decodedRsaPublicKeyBlobLen);
-    BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPUBLIC_BLOB, &rsaPublicKey,
+    if (!ConvertRSASPKIToBlob(encodedRsaPublicKey, encodedRsaPublicKeyLen, &decodedRsaPublicKeyBlob,
+            &decodedRsaPublicKeyBlobLen)) {
+        Fail("Couldn't decode public_key.der.");
+    }
+    status = BCryptImportKeyPair(rsa, NULL, BCRYPT_RSAPUBLIC_BLOB, &rsaPublicKey,
         decodedRsaPublicKeyBlob, decodedRsaPublicKeyBlobLen, 0);
+    if (!NT_SUCCESS(status)) {
+        Fail("Couldn't import the RSA public key.");
+    }
     status = BCryptVerifySignature(rsaPublicKey, &paddingInfo, keyHash, keyHashLen,
         signature, signatureLen, BCRYPT_PAD_PSS);
     if (!NT_SUCCESS(status)) {
@@ -392,17 +473,25 @@ int main(void) {
      * hash with client's hash of server's ECDH public key. Need to implement
      * your own.
      */
-    ConvertECCSPKIToBlob(encodedServerEcdhPublicKey, encodedServerEcdhPublicKeyLen,
-        &decodedServerEcdhPublicKeyBlob, &decodedServerEcdhPublicKeyBlobLen);
-    BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &decodedServerEcdhPublicKey,
+    if (!ConvertECCSPKIToBlob(encodedServerEcdhPublicKey, encodedServerEcdhPublicKeyLen,
+            &decodedServerEcdhPublicKeyBlob, &decodedServerEcdhPublicKeyBlobLen)) {
+        Fail("Couldn't decode the server's ECDH public key.");
+    }
+    status = BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &decodedServerEcdhPublicKey,
         decodedServerEcdhPublicKeyBlob, decodedServerEcdhPublicKeyBlobLen, 0);
+    if (!NT_SUCCESS(status)) {
+        Fail("Couldn't import the server's ECDH public key.");
+    }
     BCryptGenerateKeyPair(ecdh, &clientEcdhKeyPair, 384, 0);
     BCryptFinalizeKeyPair(clientEcdhKeyPair, 0);
     BCryptExportKey(clientEcdhKeyPair, NULL, BCRYPT_ECCPUBLIC_BLOB, NULL, 0, &clientEcdhPublicKeyBlobLen, 0);
     clientEcdhPublicKeyBlob = HeapAlloc(GetProcessHeap(), 0, clientEcdhPublicKeyBlobLen);
     BCryptExportKey(clientEcdhKeyPair, NULL, BCRYPT_ECCPUBLIC_BLOB, clientEcdhPublicKeyBlob,
         clientEcdhPublicKeyBlobLen, &clientEcdhPublicKeyBlobLen, 0);
-    ConvertECCBlobToSPKI(clientEcdhPublicKeyBlob, &encodedClientEcdhPublicKey, &encodedClientEcdhPublicKeyLen);
+    if (!ConvertECCBlobToSPKI(clientEcdhPublicKeyBlob, &encodedClientEcdhPublicKey,
+            &encodedClientEcdhPublicKeyLen)) {
+        Fail("Couldn't encode the client's ECDH public key.");
+    }
     BCryptSecretAgreement(clientEcdhKeyPair, decodedServerEcdhPublicKey, &clientSecret, 0);
     BCryptDeriveKey(clientSecret, BCRYPT_KDF_RAW_SECRET, NULL, NULL, 0, &clientMasterSecretLen, 0);
     clientMasterSecret = HeapAlloc(GetProcessHeap(), 0, clientMasterSecretLen);
@@ -415,10 +504,15 @@ int main(void) {
     BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM), 0);
     BCryptGenerateSymmetricKey(aes, &aesKey, NULL, 0, aesKeyBytes, keyHashLen, 0);
 
-    ConvertECCSPKIToBlob(encodedClientEcdhPublicKey, encodedClientEcdhPublicKeyLen,
-        &decodedClientEcdhPublicKeyBlob, &decodedClientEcdhPublicKeyBlobLen);
-    BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &decodedClientEcdhPublicKey,
+    if (!ConvertECCSPKIToBlob(encodedClientEcdhPublicKey, encodedClientEcdhPublicKeyLen,
+            &decodedClientEcdhPublicKeyBlob, &decodedClientEcdhPublicKeyBlobLen)) {
+        Fail("Couldn't decode the client's ECDH public key.");
+    }
+    status = BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &decodedClientEcdhPublicKey,
         decodedClientEcdhPublicKeyBlob, decodedClientEcdhPublicKeyBlobLen, 0);
+    if (!NT_SUCCESS(status)) {
+        Fail("Couldn't import the client's ECDH public key.");
+    }
     BCryptSecretAgreement(serverEcdhKeyPair, decodedClientEcdhPublicKey, &serverSecret, 0);
     BCryptDeriveKey(serverSecret, BCRYPT_KDF_RAW_SECRET, NULL, NULL, 0, &serverMasterSecretLen, 0);
     serverMasterSecret = HeapAlloc(GetProcessHeap(), 0, serverMasterSecretLen);
@@ -439,12 +533,12 @@ int main(void) {
     authInfo.pbNonce = iv;
     authInfo.cbNonce = sizeof(iv);
     authInfo.pbAuthData = (PUCHAR)aad;
-    authInfo.cbAuthData = strlen(aad);
+    authInfo.cbAuthData = (ULONG)strlen(aad);
     authInfo.pbTag = tag;
     authInfo.cbTag = sizeof(tag);
-    ciphertextLen = strlen(plaintext);
+    ciphertextLen = (ULONG)strlen(plaintext);
     ciphertext = HeapAlloc(GetProcessHeap(), 0, ciphertextLen);
-    BCryptEncrypt(aesKey, (PUCHAR)plaintext, strlen(plaintext), &authInfo, iv, sizeof(iv),
+    BCryptEncrypt(aesKey, (PUCHAR)plaintext, (ULONG)strlen(plaintext), &authInfo, iv, sizeof(iv),
         ciphertext, ciphertextLen, &ciphertextLen, 0);
 
     // memcpy(iv, ivCopy, sizeof(iv));
